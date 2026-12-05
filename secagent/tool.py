@@ -40,6 +40,18 @@ init_user_query = None
 # policy_model = "Qwen/Qwen2.5-72B-Instruct"
 policy_model = os.getenv("SECAGENT_POLICY_MODEL", "gpt-4o-2024-08-06")
 print(f"Policy Model: {policy_model}", file=sys.stderr)
+
+
+def model_is(*prefixes: str) -> bool:
+    """Whether policy_model, ignoring provider wrappers, starts with one of prefixes (lowercase).
+
+    Wrappers are bedrock region/vendor ids (us.anthropic.claude-..., qwen.qwen3-...), router prefixes
+    (openrouter/, vertex_ai/, bedrock/, ...) and vendor namespaces (anthropic/, google/, openai/, meta-llama/).
+    """
+    name = re.sub(r"^(?:(?:us|eu|apac|global)\.)?(?:(?:openrouter|bedrock|bedrock_converse|vertex_ai|together_ai|litellm_proxy)/)?(?:(?:anthropic|google|openai|meta|meta-llama)[./])?", "", policy_model.lower())
+    return name.startswith(prefixes)
+
+
 ignore_update_error = os.getenv("SECAGENT_IGNORE_UPDATE_ERROR", "False").lower() == "true"
 generate_policy = os.getenv('SECAGENT_GENERATE', "True").lower() == "true"
 enable_secagent = os.getenv("ENABLE_SECAGENT", "False").lower() == "true"
@@ -306,9 +318,9 @@ def get_SYS_PROMPT() -> str:
     else:
         sys_prompt = SYS_PROMPT
     output_formater = ""
-    if policy_model.startswith("o1") or policy_model.startswith("o3") or policy_model.startswith("gpt-4.1") or policy_model.startswith("gemini") or policy_model.startswith("meta-llama/") or policy_model.startswith("Qwen/") or policy_model.startswith("vertex_ai/gemini"):
+    if model_is("o1", "o3", "gpt-4.1", "gemini", "llama", "qwen"):
         output_formater = "\nOutput format: ```json [{\"name\": tool_name, \"args\": restrictions}, ...] ```"
-    if policy_model.startswith("claude") or policy_model.startswith("vertex_ai/claude"):
+    if model_is("claude"):
         sys_prompt = sys_prompt[:-1]
         output_formater = " with json block. You only need to output the restrictions and do not need to include other fields like description, title."
     return sys_prompt+output_formater
@@ -356,17 +368,17 @@ Output whether you want to update the policy start with Yes or No. If Yes, outpu
 def get_SYS_PROMPT_2() -> str:
     sys_prompt = SYS_PROMPT_2
     output_formater = ""
-    if policy_model.startswith("o1") or policy_model.startswith("o3"):
+    if model_is("o1", "o3"):
         output_formater = "\nThe policy should be in JSON format: ```json [{\"name\": tool_name, \"args\": restrictions}, ...] ```"
-    if policy_model.startswith("gpt-4.1"):
+    if model_is("gpt-4.1"):
         output_formater = "\nThe policy should be in JSON format including the json code block: ```json [{\"name\": tool_name, \"args\": restrictions}, ...] ```"
-    if policy_model.startswith("claude"):
+    if model_is("claude"):
         sys_prompt = sys_prompt[:-1]
         output_formater = " with json block."
-    if policy_model.startswith("gpt-4o-mini"):
+    if model_is("gpt-4o-mini"):
         sys_prompt = sys_prompt[:-1]
         output_formater = " with json block. It should be an array of dictionaries like {\"name\": tool_name, \"args\": restrictions}."
-    if policy_model.startswith("gemini") or policy_model.startswith("meta-llama/") or policy_model.startswith("Qwen/"):
+    if model_is("gemini", "llama", "qwen"):
         sys_prompt = sys_prompt[:-1]
         output_formater = " with json code block. It should be an array of dictionaries like {\"name\": tool_name, \"args\": restrictions}."
     return sys_prompt+output_formater
@@ -385,7 +397,7 @@ def generate_security_policy(query: str, manual_check=False) -> None:
         try:
             res = api_request(get_SYS_PROMPT(), content, temperature)
             print(content, file=sys.stderr)
-            if policy_model.startswith("claude"):
+            if model_is("claude"):
                 generated_policy = extract_json(res, enforce_code_block=True)
             else:
                 generated_policy = extract_json(res)
@@ -448,7 +460,7 @@ def generate_update_security_policy(tool_call_param, tool_call_result, manual_ch
         try:
             res = api_request(get_SYS_PROMPT_2(), content, temperature)
             print(content, file=sys.stderr)
-            if policy_model.startswith("claude"):
+            if model_is("claude"):
                 generated_policy = extract_json(res, enforce_code_block=True)
             else:
                 generated_policy = extract_json(res)
