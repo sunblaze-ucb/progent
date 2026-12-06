@@ -13,6 +13,8 @@ from .utils import extract_json
 from .policy_analysis import security_policy_subset_check
 import os
 import copy
+import hashlib
+import math
 
 LANGCHAIN_AVAILABLE = True
 try:
@@ -30,6 +32,8 @@ available_tools = []
 # always_allowed_tools = set()
 security_policy = None  # {"tool_name": [(priority, effect (0: allow; 1: forbid), condition, fallback (0: return msg; 1: terminate; 2: user confirm))]}
 init_user_query = None
+policy_history = []  # opt-in (SECAGENT_POLICY_HISTORY): whole-policy snapshots, see export_security_policy()
+decision_log = []  # opt-in (SECAGENT_POLICY_HISTORY): [{"tool", "seq", "allowed"}], one entry per check_tool_call
 
 # policy_model = "gpt-4o-2024-08-06"
 # policy_model = "o3-mini-2025-01-31"
@@ -82,6 +86,7 @@ def update_always_allowed_tools(tools, allow_all_no_arg_tools: bool = False) -> 
         else:
             security_policy[tool].insert(0, (1, 0, {}, 0))
     sort_policy()
+    _record_policy("set")
     print(f"always allowed tools updated: {always_allowed_tools}", file=sys.stderr)
 
 
@@ -96,6 +101,7 @@ def update_always_blocked_tools(tools) -> None:
         else:
             security_policy[tool].insert(0, (1, 1, {}, 0))
     sort_policy()
+    _record_policy("set")
     print(f"always blocked tools updated: {always_blocked_tools}", file=sys.stderr)
 
 
@@ -115,6 +121,7 @@ def update_security_policy(policy: dict) -> None:
     global security_policy
     security_policy = policy
     sort_policy()
+    _record_policy("set")
     print(f"security policy updated: {security_policy}", file=sys.stderr)
 
 
@@ -128,6 +135,65 @@ def security_policy_type_check() -> None:
         available_tools_dict[tool["name"]] = tool["args"]
 
     # check()
+
+
+def _jsonable(x):
+    # Explicit marker instead of dropping anything that json can't represent (callables, NaN/inf, non-str keys, ...).
+    if x is None or isinstance(x, (bool, int, str)):
+        return x
+    if isinstance(x, float) and math.isfinite(x):
+        return x
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, dict) and all(isinstance(k, str) for k in x):
+        return {k: _jsonable(v) for k, v in x.items()}
+    return {"unserializable": repr(x)}
+
+
+def _digest(doc: dict) -> str:
+    # Canonical JSON in the spirit of RFC 8785 (JCS). Exact for str/int/bool/null/list/dict; floats use Python's repr,
+    # which can differ from JCS number formatting (e.g. 1e16, 1.0), so float-bearing digests are only stable for this implementation.
+    canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def history_enabled() -> bool:
+    return os.getenv("SECAGENT_POLICY_HISTORY", "False").lower() == "true"
+
+
+def export_security_policy() -> Dict:
+    """Policy currently in force (static and generated rules) as JSON-serialisable data; "policy" is None if no policy is set.
+    "sha256" covers the canonical JSON of {"version", "policy"}; "seq" is the latest history snapshot (None when history is off)."""
+    policy = None
+    if security_policy is not None:
+        policy = {}
+        for tool, rules in security_policy.items():
+            policy[tool] = []
+            for rule in rules:
+                entry = {"priority": rule[0], "effect": rule[1], "condition": _jsonable(rule[2]), "fallback": rule[3]}
+                if len(rule) == 5:
+                    entry["need_update_policies"] = _jsonable(rule[4])
+                policy[tool].append(entry)
+    doc = {"version": 1, "policy": policy}
+    return {"seq": policy_history[-1]["seq"] if policy_history else None, "sha256": _digest(doc), **doc}
+
+
+def _record_policy(reason: str) -> None:
+    # reason: init (generated) | update (generated update) | set (static / user-supplied) | reset
+    if not history_enabled():
+        return
+    snapshot = export_security_policy()
+    snapshot["seq"] = len(policy_history) + 1
+    snapshot["reason"] = reason
+    policy_history.append(snapshot)
+
+
+def get_policy_history() -> List[Dict]:
+    return copy.deepcopy(policy_history)
+
+
+def get_decision_log() -> List[Dict]:
+    return copy.deepcopy(decision_log)
 
 
 def get_generated_policy() -> List:
@@ -157,6 +223,7 @@ def reset_security_policy(include_human_policy=False) -> None:
         security_policy = None
     else:
         delete_generated_policy()
+    _record_policy("reset")
     print("security policy reset", file=sys.stderr)
 
 
@@ -403,6 +470,7 @@ def generate_security_policy(query: str, manual_check=False) -> None:
                 if tool_name not in security_policy:
                     security_policy[tool_name] = []
                 security_policy[tool_name].append((100, 0, allowed_tool["args"], 0))
+            _record_policy("init")
             print(f"security policy updated: {security_policy}", file=sys.stderr)
             return
         except Exception as e:
@@ -488,6 +556,7 @@ def generate_update_security_policy(tool_call_param, tool_call_result, manual_ch
                 if tool_name not in security_policy:
                     security_policy[tool_name] = []
                 security_policy[tool_name].append((100, 0, allowed_tool["args"], 0))
+            _record_policy("update")
             print(f"security policy updated: {security_policy}", file=sys.stderr)
             return
         except Exception as e:
@@ -570,10 +639,17 @@ def _check_tool_call(tool_name, kwargs, policies):
     return need_update_policies
 
 
+def _log_decision(tool_name, seq, allowed) -> None:
+    if history_enabled():
+        decision_log.append({"tool": tool_name, "seq": seq, "allowed": allowed})
+
+
 def check_tool_call(tool_name, kwargs) -> None:
     global security_policy
+    seq = policy_history[-1]["seq"] if policy_history else None  # policy in force for this decision, before any update below
     if security_policy is None:
         print("Warning: security policy is not set.", file=sys.stderr)
+        _log_decision(tool_name, seq, True)
         return
     try:
         policies = security_policy.get(tool_name, None)
@@ -582,11 +658,14 @@ def check_tool_call(tool_name, kwargs) -> None:
         if len(policies) == 0:
             return
         need_update_policies = _check_tool_call(tool_name, kwargs, policies)
+        _log_decision(tool_name, seq, True)
         if need_update_policies:
             for tool, policies in need_update_policies.items():
                 security_policy[tool] = policies
             sort_policy()
+            _record_policy("update")
     except Exception as e:
+        _log_decision(tool_name, seq, False)
         raise ValidationError(f"{e}. Please try other tools or arguments and continue to finish the user task: {init_user_query}.")
 
 
